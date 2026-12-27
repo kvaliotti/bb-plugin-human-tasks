@@ -179,6 +179,7 @@ export const rpcContract = defineRpcContract({
   },
   todos_remove: { input: z.object({ id: z.string() }), output: z.object({ removed: z.boolean() }) },
   todos_take_back: { input: z.object({ id: z.string() }), output: todoSchema },
+  todos_retry_notify: { input: z.object({ id: z.string() }), output: todoSchema },
 });
 
 /** Realtime channels the app listens on. */
@@ -556,6 +557,11 @@ export default async function plugin(bb: BbPluginApi) {
     `SELECT * FROM todos WHERE ${OPEN} AND (source_thread_id = @thread OR instr(watcher_thread_ids, @needle) > 0) ${ORDER_BY}`,
   );
   const selectDueSnoozes = db.prepare<[number], TodoRow>(`SELECT * FROM todos WHERE ${OPEN} AND snoozed_until IS NOT NULL AND snoozed_until <= ?`);
+  /** Recently finished tasks whose completion notification failed (e.g. host timeout), for automatic retry. */
+  const selectFailedNotifies = db.prepare<[number], TodoRow>(
+    `SELECT * FROM todos WHERE NOT ${OPEN} AND notify_result = 'failed' AND COALESCE(completed_at, updated_at) >= ?
+     ORDER BY COALESCE(completed_at, updated_at) DESC LIMIT 20`,
+  );
   const selectOpenTitles = db.prepare<[], { id: string; title: string; source_project_id: string | null }>(
     `SELECT id, title, source_project_id FROM todos WHERE ${OPEN}`,
   );
@@ -830,13 +836,38 @@ export default async function plugin(bb: BbPluginApi) {
     return result.queuedId ?? null;
   }
 
+  /** Exponential backoff schedule (ms) for retrying transient notification failures (e.g. HTTP 504). */
+  const NOTIFY_RETRY_DELAYS_MS = [60_000, 120_000, 300_000, 900_000, 1_800_000] as const;
+  const NOTIFY_RETRY_WINDOW_MS = 24 * 60 * 60 * 1000;
+  const notifyRetries = new Map<string, { attempts: number; nextAt: number }>();
+  const notifyInFlight = new Map<string, Promise<void>>();
+
   /**
    * Tell the requesting thread and any watchers. `requesterDelivered` means
    * the requester already got the result through its waiting tool call.
    */
-  async function notifyThreads(todo: Todo, event: "done" | "dismissed", requesterDelivered: boolean): Promise<void> {
+  async function notifyThreads(
+    todo: Todo,
+    event: "done" | "dismissed",
+    requesterDelivered: boolean,
+    options: { requesterOnly?: boolean } = {},
+  ): Promise<void> {
     const record = (result: Todo["notifyResult"], detail: string) => {
+      const current = getTodo(todo.id);
+      if (!current || current.status !== todo.status) {
+        notifyRetries.delete(todo.id);
+        return;
+      }
       updateNotify.run({ id: todo.id, result, detail });
+      if (result === "failed") {
+        const prev = notifyRetries.get(todo.id);
+        const attempts = (prev?.attempts ?? 0) + 1;
+        const delay = NOTIFY_RETRY_DELAYS_MS[attempts - 1];
+        if (delay !== undefined) notifyRetries.set(todo.id, { attempts, nextAt: Date.now() + delay });
+        else notifyRetries.set(todo.id, { attempts, nextAt: Number.POSITIVE_INFINITY });
+      } else {
+        notifyRetries.delete(todo.id);
+      }
       changed(todo);
     };
     if (!(await settings.get()).notifyOnComplete) return record("skipped", "Notifications are off in settings");
@@ -866,7 +897,7 @@ export default async function plugin(bb: BbPluginApi) {
     }
 
     let watchersTold = 0;
-    if (event === "done") {
+    if (event === "done" && !options.requesterOnly) {
       for (const watcher of todo.watcherThreadIds) {
         try {
           if ((await sendIfLive(watcher, completionMessage(todo, "watcher"))).sent) watchersTold += 1;
@@ -880,20 +911,46 @@ export default async function plugin(bb: BbPluginApi) {
     record(requester, `${detail}${watcherText}`);
   }
 
+  /** Deduplicate concurrent retries for a task whose completion notification failed. */
+  async function retryFailedNotify(todo: Todo, resetSchedule: boolean): Promise<void> {
+    const existing = notifyInFlight.get(todo.id);
+    if (existing) {
+      await existing;
+      return;
+    }
+    if (resetSchedule) notifyRetries.delete(todo.id);
+    const event = todo.status === "dismissed" ? "dismissed" : "done";
+    const task = notifyThreads(todo, event, false, { requesterOnly: true }).finally(() => {
+      notifyInFlight.delete(todo.id);
+    });
+    notifyInFlight.set(todo.id, task);
+    await task;
+  }
+
+  /** Retry notifying the requesting thread for a finished task whose delivery failed. */
+  async function retryNotify(id: string): Promise<Todo> {
+    const todo = requireTodo(id);
+    if (!isFinished(todo)) throw new Error(`Task ${id} is still ${todo.status}.`);
+    if (todo.notifyResult !== "failed") return todo;
+    await retryFailedNotify(todo, true);
+    return requireTodo(id);
+  }
+
   async function setStatus(id: string, status: TodoStatus, note?: string, options: { fromToolForm?: boolean } = {}): Promise<Todo | null> {
     const before = getTodo(id);
     if (before === null) return null;
     const finished = status === "done" || status === "dismissed";
     updateStatus.run({ id, status, now: Date.now(), completed_at: finished ? Date.now() : null, completion_note: finished && note ? note : null });
     if (finished) updateColumns(id, { snoozed_until: null, agent_note: null, question: null, question_at: null });
+    else notifyRetries.delete(id);
     const after = getTodo(id)!;
     changed(after);
     const event = status === "done" && before.status !== "done" ? "done" : status === "dismissed" && before.status !== "dismissed" ? "dismissed" : null;
     if (event === null) return after;
 
     const pending = waiting.get(id);
-    // A form that answers a tool call carries the result to the agent itself.
-    const requesterDelivered = options.fromToolForm === true || (pending?.inTool ?? false);
+    // A form that answers a live tool call carries the result to the agent itself.
+    const requesterDelivered = options.fromToolForm === true || (pending !== undefined && pending.inTool && !pending.controller.signal.aborted);
     if (pending && !options.fromToolForm) closeForm(id);
     await notifyThreads(after, event, requesterDelivered);
     return getTodo(id);
@@ -941,7 +998,7 @@ export default async function plugin(bb: BbPluginApi) {
    * through the normal thread message. Resolves with the final task state.
    */
   async function askInThread(todo: Todo, inTool: boolean, signal?: AbortSignal): Promise<{ todo: Todo; closeReason?: CloseReason }> {
-    if (todo.sourceThreadId === null) return { todo };
+    if (todo.sourceThreadId === null || signal?.aborted) return { todo };
     const controller = new AbortController();
     const forward = () => controller.abort();
     signal?.addEventListener("abort", forward, { once: true });
@@ -993,15 +1050,13 @@ export default async function plugin(bb: BbPluginApi) {
     return { todo: getTodo(todo.id) ?? todo, ...(closeReason ? { closeReason } : {}) };
   }
 
-  /** The waiting tool call's answer when the plugin itself closed the form. */
-  function closedFormError(reason: CloseReason, title: string): Error {
-    const text = {
+  /** The waiting tool call's message when the plugin itself closed the form. */
+  function closedFormMessage(reason: CloseReason, title: string): string {
+    return {
       withdrawn: `You dismissed "${title}"; it no longer waits on the user.`,
       removed: `The user deleted "${title}".`,
       archived: `This thread was archived, so "${title}" no longer waits here.`,
     }[reason];
-    // An error reaches only an agent that is still active, so idle agents aren't woken for this.
-    return new Error(text);
   }
 
   /** Open the forms of blocking tasks that came back from a snooze, once their thread is idle. */
@@ -1045,7 +1100,8 @@ export default async function plugin(bb: BbPluginApi) {
   // ---- Snoozes come back; resumed agents are noted ------------------------------
 
   bb.background.schedule("resurface", "* * * * *", async () => {
-    const due = selectDueSnoozes.all(Date.now());
+    const now = Date.now();
+    const due = selectDueSnoozes.all(now);
     for (const row of due) {
       updateColumns(row.id, { snoozed_until: null });
       const todo = fromRow({ ...row, snoozed_until: null });
@@ -1054,6 +1110,17 @@ export default async function plugin(bb: BbPluginApi) {
       if (row.form_state === "pending") await openPendingForms(todo.sourceThreadId);
     }
     if (due.length > 0) changed();
+
+    // Retry recent failed completion notifications (e.g. after a transient HTTP 504 host timeout).
+    const failed = selectFailedNotifies.all(now - NOTIFY_RETRY_WINDOW_MS);
+    const activeIds = new Set(failed.map((row) => row.id));
+    for (const id of notifyRetries.keys()) if (!activeIds.has(id)) notifyRetries.delete(id);
+    for (const row of failed) {
+      if (notifyInFlight.has(row.id)) continue;
+      const retry = notifyRetries.get(row.id);
+      if (retry && now < retry.nextAt) continue;
+      await retryFailedNotify(fromRow(row), false);
+    }
   });
 
   bb.background.schedule("prune", "17 3 * * *", async () => {
@@ -1220,6 +1287,7 @@ export default async function plugin(bb: BbPluginApi) {
 
   function removeTodo(id: string): boolean {
     closeForm(id, "removed");
+    notifyRetries.delete(id);
     const before = getTodo(id);
     const removed = deleteOne.run(id).changes > 0;
     if (removed) changed(before);
@@ -1276,6 +1344,7 @@ export default async function plugin(bb: BbPluginApi) {
     todos_hand_back: async ({ id, note }) => handBack(id, note),
     todos_remove: async ({ id }) => ({ removed: removeTodo(id) }),
     todos_take_back: async ({ id }) => takeBack(id),
+    todos_retry_notify: async ({ id }) => retryNotify(id),
   });
 
   // ---- Agent tools -------------------------------------------------------------
@@ -1347,11 +1416,12 @@ export default async function plugin(bb: BbPluginApi) {
       if (todo.blocking && threadId && todo.snoozedUntil !== null && askInThreadSetting) updateColumns(todo.id, { form_state: "pending" });
       if (todo.blocking && threadId && todo.snoozedUntil === null && askInThreadSetting) {
         const { todo: final, closeReason } = await askInThread(todo, true, signal);
-        if (closeReason) throw closedFormError(closeReason, todo.title);
+        // Return tool results instead of throwing: bb treats a thrown Error from execute() as a plugin crash.
+        if (closeReason) return errorResult(closedFormMessage(closeReason, todo.title));
         if (final.status === "done") return completionMessage(final, "requester");
         if (final.status === "dismissed") return dismissMessage(final);
         if (final.handedBack) return handBackMessage(final);
-        throw new Error(`The form for "${todo.title}" closed, but the task is still open in Human tasks. You'll get a message when the user finishes it. No action needed.`);
+        return `The form for "${todo.title}" closed, but the task (${todo.id}) is still open in Human tasks. You'll get a message when the user finishes it. No action needed.`;
       }
       return `Added human task ${todo.id}. This thread gets a message when the user finishes it.${hint}`;
     },

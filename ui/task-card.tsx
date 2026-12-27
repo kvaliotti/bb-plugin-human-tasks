@@ -309,18 +309,25 @@ export function TaskCard({ task, focused }: { task: TodoView; focused: boolean }
               {task.completionNote}
             </p>
           ) : null}
-          {task.status === "done" ? (
-            <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
-              <Icon
-                name={task.resumedAt ? "human-tasks/check-circle" : task.notifyResult === "failed" ? "human-tasks/alert" : task.notifyResult === "notified" ? "human-tasks/bell-ring" : "human-tasks/bell-off"}
-                className={cn("size-3.5", task.resumedAt && "text-primary")}
-              />
-              {task.resumedAt
-                ? `The agent picked it back up ${timeAgo(task.resumedAt)}`
-                : task.notifyResult === "notified"
-                  ? `${task.notifyDetail ?? "The agent was told"}; waiting for it to pick up`
-                  : task.notifyDetail}
-            </p>
+          {task.status === "done" || (task.status === "dismissed" && task.notifyResult === "failed") ? (
+            <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+              <p className="flex items-center gap-1.5">
+                <Icon
+                  name={task.resumedAt ? "human-tasks/check-circle" : task.notifyResult === "failed" ? "human-tasks/alert" : task.notifyResult === "notified" ? "human-tasks/bell-ring" : "human-tasks/bell-off"}
+                  className={cn("size-3.5", task.resumedAt && "text-primary", task.notifyResult === "failed" && "text-destructive")}
+                />
+                {task.resumedAt
+                  ? `The agent picked it back up ${timeAgo(task.resumedAt)}`
+                  : task.notifyResult === "notified"
+                    ? `${task.notifyDetail ?? "The agent was told"}; waiting for it to pick up`
+                    : task.notifyDetail}
+              </p>
+              {task.notifyResult === "failed" ? (
+                <Button size="sm" variant="outline" className="h-6 px-2 text-xs" disabled={actions.busy} onClick={() => void actions.retryNotify()}>
+                  Retry
+                </Button>
+              ) : null}
+            </div>
           ) : null}
 
           {!finished && !task.handedBack ? <NoteField task={task} state={noteState} inputRef={noteRef} /> : null}

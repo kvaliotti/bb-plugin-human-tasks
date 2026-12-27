@@ -204,7 +204,7 @@ describe("blocking tasks in the thread", () => {
     expect(sends()).toHaveLength(0);
   });
 
-  it("keeps the task open when the user picks Later", async () => {
+  it("keeps the task open when the user picks Later without throwing a plugin error", async () => {
     const { harness, list, setStatus, sends, waitForInteraction } = await setup({ thr_a: live("thr_a") });
     const call = harness.behavior.callAgentTool(
       "human_task_create",
@@ -212,8 +212,8 @@ describe("blocking tasks in the thread", () => {
       { threadId: "thr_a", projectId: "proj_1" },
     );
     harness.behavior.cancelInteraction((await waitForInteraction()).id);
-    // An error reaches only an agent that is still active, so an idle one is not woken.
-    await expect(call).rejects.toThrow("still open");
+    const result = await call;
+    expect(typeof result === "string" ? result : JSON.stringify(result)).toContain("still open");
     expect((await list())[0]).toMatchObject({ status: "open", waitingInThread: false });
     // Finishing it later falls back to an ordinary thread message.
     await setStatus((await list())[0]!.id, "done");
@@ -509,7 +509,9 @@ describe("forms the plugin closes itself", () => {
     await waitForInteraction();
     const [task] = await list();
     await harness.behavior.callAgentTool("human_task_update", { id: task!.id, action: "dismiss" }, { threadId: "thr_a" });
-    await expect(call).rejects.toThrow("You dismissed");
+    const result = await call;
+    expect(result).toMatchObject({ isError: true });
+    expect(JSON.stringify(result)).toContain("You dismissed");
   });
 
   it("closes the form when the thread is archived and records nothing as delivered", async () => {
@@ -521,7 +523,9 @@ describe("forms the plugin closes itself", () => {
     );
     await waitForInteraction();
     await harness.behavior.emitThreadEvent("thread.archived", { thread: live("thr_a", { archivedAt: Date.now() }) });
-    await expect(call).rejects.toThrow("archived");
+    const result = await call;
+    expect(result).toMatchObject({ isError: true });
+    expect(JSON.stringify(result)).toContain("archived");
     expect((await list())[0]).toMatchObject({ status: "open", waitingInThread: false });
   });
 
@@ -533,7 +537,7 @@ describe("forms the plugin closes itself", () => {
       { threadId: "thr_a", projectId: "proj_1" },
     );
     harness.behavior.cancelInteraction((await waitForInteraction()).id);
-    await expect(later).rejects.toThrow("still open");
+    expect(JSON.stringify(await later)).toContain("still open");
     void harness.behavior.callAgentTool(
       "human_task_create",
       { title: "Sign the lease", instructions: "Sign.", agent_needs: "A person", blocking: true },
@@ -629,5 +633,46 @@ describe("re-review fixes", () => {
     await create("thr_a");
     await setStatus((await list())[0]!.id, "done");
     expect((await list())[0]!.thread?.state).toBe("unknown");
+  });
+
+  it("retries failed completion notifications automatically on resurface and on demand without re-notifying watchers", async () => {
+    let failRequester = true;
+    const { harness, create, list, setStatus, sends } = await setup({ thr_a: live("thr_a"), thr_b: live("thr_b") });
+    harness.sdk.stub("threads.send", async ({ threadId }: { threadId: string }) => {
+      if (threadId === "thr_a" && failRequester) throw new Error("HTTP 504: Timed out waiting for command result");
+      return { ok: true, delivery: "sent" };
+    });
+    await create("thr_a");
+    await create("thr_b"); // joins as watcher
+    const [task] = await list();
+
+    const failed = await setStatus(task!.id, "done", "Done");
+    expect(failed.notifyResult).toBe("failed");
+    expect(sends().map((s) => s.threadId)).toEqual(["thr_a", "thr_b"]);
+
+    // Within backoff window, resurface skips retrying.
+    failRequester = false;
+    await harness.behavior.runSchedule("resurface");
+    expect((await list())[0]!.notifyResult).toBe("failed");
+
+    // Once backoff elapses, resurface delivers to the requester only (watcher is not notified twice).
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(Date.now() + 65_000);
+      await harness.behavior.runSchedule("resurface");
+      expect((await list())[0]!.notifyResult).toBe("notified");
+      expect(sends().map((s) => s.threadId)).toEqual(["thr_a", "thr_b", "thr_a"]);
+    } finally {
+      vi.useRealTimers();
+    }
+
+    // Manual retry RPC works immediately when a notification fails.
+    failRequester = true;
+    await create("thr_a", { title: "Second task" });
+    const second = (await list()).find((t) => t.title === "Second task")!;
+    expect((await setStatus(second.id, "done")).notifyResult).toBe("failed");
+    failRequester = false;
+    const retried = (await harness.behavior.callRpc("todos_retry_notify", { id: second.id })) as Todo;
+    expect(retried.notifyResult).toBe("notified");
   });
 });
