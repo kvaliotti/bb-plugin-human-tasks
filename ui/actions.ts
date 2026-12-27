@@ -74,6 +74,12 @@ export function useTaskActions(id: string) {
         toast.success("It's yours again. The agent was told to stop.");
         return task;
       }),
+    retryNotify: () =>
+      run(async () => {
+        const task = await rpc.call("todos_retry_notify", { id });
+        finishToast(task, "Retried");
+        return task;
+      }),
     remove: () => run(() => rpc.call("todos_remove", { id })),
   };
 }
